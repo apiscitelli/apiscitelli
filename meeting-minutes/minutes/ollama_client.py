@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import socket
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
 class OllamaError(Exception):
     pass
+
+
+class RequestAborted(OllamaError):
+    """Raised when abort() stops a request (the user pressed Cancel)."""
 
 
 class OllamaClient:
@@ -27,28 +35,58 @@ class OllamaClient:
         self.temperature = temperature
         self.timeout = timeout
         self._send_think_flag = True
+        self._lock = threading.Lock()
+        self._connection: http.client.HTTPConnection | None = None
+        self._aborted = False
 
     # ------------------------------------------------------------------ helpers
+    def abort(self) -> None:
+        """Stop the request in progress (safe to call from another thread).
+
+        Closing the connection also makes Ollama stop generating."""
+        with self._lock:
+            self._aborted = True
+            connection = self._connection
+        if connection is not None and connection.sock is not None:
+            try:
+                connection.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def _post(self, path: str, payload: dict) -> dict:
-        data = json.dumps(payload).encode("utf-8")
-        request = urllib.request.Request(
-            self.base_url + path,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        url = urllib.parse.urlsplit(self.base_url + path)
+        connection_class = (http.client.HTTPSConnection if url.scheme == "https"
+                            else http.client.HTTPConnection)
+        connection = connection_class(url.hostname, url.port, timeout=self.timeout)
+        with self._lock:
+            if self._aborted:
+                raise RequestAborted("Cancelled")
+            self._connection = connection
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise OllamaError(f"Ollama returned HTTP {exc.code}: {body}") from exc
-        except urllib.error.URLError as exc:
+            connection.request("POST", url.path, body=json.dumps(payload).encode("utf-8"),
+                               headers={"Content-Type": "application/json"})
+            response = connection.getresponse()
+            body = response.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException) as exc:
+            if self._aborted:
+                raise RequestAborted("Cancelled") from exc
+            if isinstance(exc, TimeoutError):
+                raise OllamaError("Ollama took too long to respond (timed out).") from exc
             raise OllamaError(
-                f"Could not reach Ollama at {self.base_url}. Is Ollama running? ({exc.reason})"
+                f"Could not reach Ollama at {self.base_url}. Is Ollama running? ({exc})"
             ) from exc
-        except TimeoutError as exc:
-            raise OllamaError("Ollama took too long to respond (timed out).") from exc
+        finally:
+            with self._lock:
+                self._connection = None
+            connection.close()
+        if self._aborted:
+            raise RequestAborted("Cancelled")
+        if response.status != 200:
+            raise OllamaError(f"Ollama returned HTTP {response.status}: {body}")
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise OllamaError(f"Unexpected reply from Ollama: {body[:200]}") from exc
 
     def check(self) -> str:
         """Confirm Ollama is running and the model is installed. Returns a status message."""
@@ -87,6 +125,8 @@ class OllamaClient:
             payload["think"] = False
         try:
             result = self._post("/api/chat", payload)
+        except RequestAborted:
+            raise
         except OllamaError as exc:
             # Older Ollama versions do not understand the "think" option.
             if self._send_think_flag and "think" in str(exc).lower():

@@ -16,7 +16,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from minutes.ollama_client import OllamaClient, OllamaError
+from minutes.ollama_client import OllamaClient, OllamaError, RequestAborted
 from minutes.pipeline import Cancelled, Settings, generate_minutes
 from minutes.readers import ReadError, read_document
 from minutes.writer import write_docx
@@ -53,6 +53,8 @@ class App:
         self.messages: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.worker: threading.Thread | None = None
+        self.active_client: OllamaClient | None = None
+        self.run_id = 0  # messages from a cancelled run are ignored
         self._build()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(100, self._poll)
@@ -183,17 +185,24 @@ class App:
             location=self.vars["location"].get(),
             chunk_words=max(300, _int(self.vars["chunk_words"].get(), 1800)),
         )
-        self.cancel_event.clear()
+        # Each run gets its own cancel flag and client, so a cancelled run that is
+        # still winding down cannot interfere with a new one.
+        self.run_id += 1
+        self.cancel_event = threading.Event()
+        self.active_client = self._client()
         self.generate_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.progress["value"] = 0
         self.worker = threading.Thread(
             target=self._run, daemon=True,
-            args=(transcript_path, self.vars["agenda"].get().strip(), output, settings, self._client()))
+            args=(self.run_id, self.cancel_event, transcript_path, self.vars["agenda"].get().strip(),
+                  output, settings, self.active_client))
         self.worker.start()
 
-    def _run(self, transcript_path, agenda_path, output, settings, client):
-        post = self.messages.put
+    def _run(self, run_id, cancel_event, transcript_path, agenda_path, output, settings, client):
+        def post(message):
+            self.messages.put((run_id,) + message)
+
         try:
             post(("log", f"Reading {Path(transcript_path).name}..."))
             transcript = read_document(transcript_path)
@@ -207,10 +216,12 @@ class App:
             post(("log", client.check()))
             minutes = generate_minutes(client, transcript, agenda, settings,
                                        progress=lambda f, m: post(("progress", f, m)),
-                                       cancel=self.cancel_event)
+                                       cancel=cancel_event)
+            if cancel_event.is_set():
+                raise Cancelled()
             path = write_docx(minutes, output)
             post(("done", str(path)))
-        except Cancelled:
+        except (Cancelled, RequestAborted):
             post(("error", None))
         except (ReadError, OllamaError) as exc:
             post(("error", str(exc)))
@@ -222,7 +233,9 @@ class App:
     def _poll(self):
         try:
             while True:
-                message = self.messages.get_nowait()
+                run_id, *message = self.messages.get_nowait()
+                if run_id != self.run_id or self.active_client is None:
+                    continue  # left over from a run that was cancelled
                 kind = message[0]
                 if kind == "log":
                     self._log(message[1])
@@ -231,12 +244,14 @@ class App:
                     self._log(message[2])
                 elif kind == "done":
                     self._finish()
+                    self.active_client = None
                     self._log(f"Saved: {message[1]}")
                     if messagebox.askyesno("Minutes ready",
                                            f"The draft minutes were saved to:\n{message[1]}\n\nOpen them now?"):
                         _open_file(message[1])
                 elif kind == "error":
                     self._finish()
+                    self.active_client = None
                     if message[1] is None:
                         self._log("Cancelled.")
                     else:
@@ -252,7 +267,12 @@ class App:
 
     def _cancel(self):
         self.cancel_event.set()
-        self._log("Cancelling after the current step finishes...")
+        if self.active_client is not None:
+            self.active_client.abort()  # stops the request Ollama is working on
+        self.active_client = None
+        self._finish()
+        self.progress["value"] = 0
+        self._log("Cancelled. You can start again.")
 
     def _log(self, text: str):
         self.log.configure(state="normal")
@@ -280,6 +300,8 @@ class App:
     def _on_close(self):
         self._save_settings()
         self.cancel_event.set()
+        if self.active_client is not None:
+            self.active_client.abort()
         self.root.destroy()
 
 

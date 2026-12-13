@@ -179,3 +179,36 @@ def test_reads_docx(tmp_path):
     path = tmp_path / "agenda.docx"
     d.save(str(path))
     assert "Approval of Agenda" in read_document(path)
+
+
+def test_abort_stops_a_slow_request():
+    """Pressing Cancel must stop a long Ollama request right away, not when it finishes."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import pytest
+
+    from minutes.ollama_client import OllamaClient, RequestAborted
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            time.sleep(30)  # a model that takes a long time to answer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    client = OllamaClient(f"http://127.0.0.1:{server.server_address[1]}")
+    try:
+        threading.Timer(0.5, client.abort).start()
+        start = time.monotonic()
+        with pytest.raises(RequestAborted):
+            client.chat("system", "user")
+        assert time.monotonic() - start < 5
+        with pytest.raises(RequestAborted):  # later requests from this run stop too
+            client.chat("system", "user")
+    finally:
+        server.shutdown()
