@@ -31,7 +31,10 @@ In the window:
 1. Click **Browse…** next to *Transcript* and choose the file.
 2. Optionally choose the *Agenda*.
 3. Fill in the organization name and meeting type (these are remembered for next time). Date and location are optional: if blank, they're taken from the transcript.
+   To add, remove or reorder meeting types, click **Edit list…** next to *Meeting type*. You can also just type a meeting type that isn't in the list.
 4. Click **Generate minutes**. Progress shows in the window; when finished you'll be asked whether to open the document.
+
+When the minutes are saved, the transcript, agenda, save location, date and location are cleared, ready for the next meeting. The minutes are saved next to the transcript as *Minutes - (transcript name).docx*; an existing file is never overwritten (a number is added instead).
 
 A one-hour meeting usually takes a few minutes, depending on your computer.
 

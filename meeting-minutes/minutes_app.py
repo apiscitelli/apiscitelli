@@ -56,6 +56,8 @@ class App:
             "last_folder": tk.StringVar(value=str(Path.home())),
             "show_activity": tk.BooleanVar(value=False),
         }
+        self.meeting_types = list(MEETING_TYPES)  # replaced by the saved list, if any
+        self.output_chosen = False  # True once the user picks the save location themselves
         self._load_settings()
         self.messages: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
@@ -81,7 +83,7 @@ class App:
         files.grid(row=0, column=0, columnspan=3, sticky="ew")
         files.columnconfigure(1, weight=1)
         self._file_row(files, 0, "Transcript:", "transcript", self._pick_transcript)
-        self._file_row(files, 1, "Agenda (optional):", "agenda", self._pick_agenda, clearable=True)
+        self._file_row(files, 1, "Agenda (optional):", "agenda", self._pick_agenda)
         self._file_row(files, 2, "Save minutes as:", "output", self._pick_output)
 
         details = ttk.LabelFrame(main, text="Meeting details", padding=8)
@@ -90,8 +92,13 @@ class App:
         ttk.Label(details, text="Organization name:").grid(row=0, column=0, sticky="w", **pad)
         ttk.Entry(details, textvariable=self.vars["org_name"]).grid(row=0, column=1, sticky="ew", **pad)
         ttk.Label(details, text="Meeting type:").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Combobox(details, textvariable=self.vars["meeting_type"], values=MEETING_TYPES).grid(
-            row=1, column=1, sticky="ew", **pad)
+        type_row = ttk.Frame(details)
+        type_row.grid(row=1, column=1, sticky="ew", **pad)
+        type_row.columnconfigure(0, weight=1)
+        self.type_box = ttk.Combobox(type_row, textvariable=self.vars["meeting_type"], values=self.meeting_types)
+        self.type_box.grid(row=0, column=0, sticky="ew")
+        ttk.Button(type_row, text="Edit list...", command=self._edit_meeting_types).grid(
+            row=0, column=1, padx=(6, 0))
         ttk.Label(details, text="Meeting date (optional):").grid(row=2, column=0, sticky="w", **pad)
         ttk.Entry(details, textvariable=self.vars["date"]).grid(row=2, column=1, sticky="ew", **pad)
         ttk.Label(details, text="Location (optional):").grid(row=3, column=0, sticky="w", **pad)
@@ -151,13 +158,10 @@ class App:
         scroll.pack(side="right", fill="y")
         self._log("Choose a transcript, optionally an agenda, then click 'Generate minutes'.")
 
-    def _file_row(self, parent, row, label, key, command, clearable=False):
+    def _file_row(self, parent, row, label, key, command):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
         ttk.Entry(parent, textvariable=self.vars[key]).grid(row=row, column=1, sticky="ew", padx=4, pady=4)
         ttk.Button(parent, text="Browse...", command=command).grid(row=row, column=2, padx=4, pady=4)
-        if clearable:
-            ttk.Button(parent, text="Clear", command=lambda: self.vars[key].set("")).grid(
-                row=row, column=3, padx=4, pady=4)
 
     # ------------------------------------------------------------ file pickers
     def _pick_transcript(self):
@@ -166,8 +170,9 @@ class App:
         if path:
             self.vars["transcript"].set(path)
             self.vars["last_folder"].set(str(Path(path).parent))
-            if not self.vars["output"].get():
-                self.vars["output"].set(str(Path(path).with_name(f"Minutes - {Path(path).stem}.docx")))
+            if not self.output_chosen or not self.vars["output"].get():
+                self.vars["output"].set(_default_output(path))
+                self.output_chosen = False
 
     def _pick_agenda(self):
         path = filedialog.askopenfilename(title="Choose the meeting agenda (optional)", filetypes=FILE_TYPES,
@@ -182,6 +187,7 @@ class App:
                                             initialfile=Path(self.vars["output"].get() or "Minutes.docx").name)
         if path:
             self.vars["output"].set(path)
+            self.output_chosen = True
 
     # ----------------------------------------------------------------- actions
     def _client(self) -> OllamaClient:
@@ -199,8 +205,7 @@ class App:
         if not transcript_path:
             messagebox.showwarning("Missing transcript", "Please choose a transcript file.")
             return
-        output = self.vars["output"].get().strip() or str(
-            Path(transcript_path).with_name(f"Minutes - {Path(transcript_path).stem}.docx"))
+        output = self.vars["output"].get().strip() or _default_output(transcript_path)
         if not output.lower().endswith(".docx"):
             output += ".docx"
         self.vars["output"].set(output)
@@ -279,6 +284,8 @@ class App:
                     self._finish(f"Finished in {_clock(time.monotonic() - self.run_started)}.", "#1a7f37")
                     self.active_client = None
                     self._log(f"Saved: {message[1]}")
+                    self._clear_meeting_fields()
+                    self._log("Ready for the next meeting: choose another transcript.")
                     if messagebox.askyesno("Minutes ready",
                                            f"The draft minutes were saved to:\n{message[1]}\n\nOpen them now?"):
                         _open_file(message[1])
@@ -351,6 +358,90 @@ class App:
         else:
             self.detail.grid_remove()
 
+    def _clear_meeting_fields(self):
+        """After minutes are saved, empty everything specific to that meeting so the next
+        one starts fresh. Organization name, meeting type and settings are kept."""
+        for key in ("transcript", "agenda", "output", "date", "location"):
+            self.vars[key].set("")
+        self.output_chosen = False
+
+    def _edit_meeting_types(self):
+        """A small window for adding, removing and reordering meeting types."""
+        win = tk.Toplevel(self.root)
+        win.title("Meeting types")
+        win.transient(self.root)
+        win.resizable(False, False)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        listbox = tk.Listbox(frame, height=10, width=36, exportselection=False)
+        listbox.grid(row=0, column=0, rowspan=5, sticky="nsew")
+        for name in self.meeting_types:
+            listbox.insert("end", name)
+
+        new_name = tk.StringVar()
+        entry = ttk.Entry(frame, textvariable=new_name, width=36)
+        entry.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+
+        def save():
+            self.meeting_types = list(listbox.get(0, "end"))
+            self.type_box.configure(values=self.meeting_types)
+            self._save_settings()
+
+        def add(_event=None):
+            name = new_name.get().strip()
+            if not name:
+                return
+            if name.lower() in (n.lower() for n in listbox.get(0, "end")):
+                messagebox.showinfo("Meeting types", f"'{name}' is already in the list.", parent=win)
+                return
+            listbox.insert("end", name)
+            listbox.selection_clear(0, "end")
+            listbox.selection_set("end")
+            listbox.see("end")
+            new_name.set("")
+            save()
+
+        def remove():
+            selected = listbox.curselection()
+            if selected:
+                listbox.delete(selected[0])
+                save()
+
+        def move(step):
+            selected = listbox.curselection()
+            if not selected:
+                return
+            i = selected[0]
+            j = i + step
+            if 0 <= j < listbox.size():
+                name = listbox.get(i)
+                listbox.delete(i)
+                listbox.insert(j, name)
+                listbox.selection_set(j)
+                save()
+
+        def restore():
+            if messagebox.askyesno("Meeting types", "Replace the list with the original meeting types?",
+                                   parent=win):
+                listbox.delete(0, "end")
+                for name in MEETING_TYPES:
+                    listbox.insert("end", name)
+                save()
+
+        entry.bind("<Return>", add)
+        ttk.Button(frame, text="Add", command=add).grid(row=5, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        ttk.Button(frame, text="Remove", command=remove).grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        ttk.Button(frame, text="Move up", command=lambda: move(-1)).grid(row=1, column=1, sticky="ew", padx=(8, 0))
+        ttk.Button(frame, text="Move down", command=lambda: move(1)).grid(row=2, column=1, sticky="ew", padx=(8, 0))
+        ttk.Button(frame, text="Restore defaults", command=restore).grid(row=3, column=1, sticky="new",
+                                                                        padx=(8, 0))
+        ttk.Label(frame, text="Type a new meeting type above and click Add.", foreground="#666").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Button(frame, text="Done", command=win.destroy).grid(row=7, column=1, sticky="e", pady=(10, 0))
+        entry.focus_set()
+        win.grab_set()
+
     def _cancel(self):
         self.cancel_event.set()
         if self.active_client is not None:
@@ -372,6 +463,9 @@ class App:
             data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
+        types = data.get("meeting_types")
+        if isinstance(types, list) and all(isinstance(t, str) for t in types):
+            self.meeting_types = [t for t in types if t.strip()]
         for key in SAVED_FIELDS:
             if key in data:
                 value = data[key]
@@ -379,8 +473,9 @@ class App:
 
     def _save_settings(self):
         try:
-            SETTINGS_FILE.write_text(json.dumps({k: self.vars[k].get() for k in SAVED_FIELDS}, indent=2),
-                                     encoding="utf-8")
+            data = {k: self.vars[k].get() for k in SAVED_FIELDS}
+            data["meeting_types"] = self.meeting_types
+            SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except OSError:
             pass
 
@@ -396,6 +491,17 @@ def _clock(seconds: float) -> str:
     seconds = int(seconds)
     hours, rest = divmod(seconds, 3600)
     return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def _default_output(transcript_path: str) -> str:
+    """'Minutes - <transcript name>.docx' next to the transcript, without overwriting an existing file."""
+    transcript = Path(transcript_path)
+    candidate = transcript.with_name(f"Minutes - {transcript.stem}.docx")
+    number = 2
+    while candidate.exists():
+        candidate = transcript.with_name(f"Minutes - {transcript.stem} ({number}).docx")
+        number += 1
+    return str(candidate)
 
 
 def _int(value: str, default: int) -> int:
