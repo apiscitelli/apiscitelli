@@ -31,7 +31,8 @@ MEETING_TYPES = ["Board of Directors", "Annual General Meeting", "Special Genera
 STALL_BEFORE_FIRST_WORD = 300  # seconds (loading a model on a slow computer takes a while)
 STALL_WHILE_WRITING = 120  # seconds
 SLOW_SPEED = 2.0  # tokens per second
-SAVED_FIELDS = ("org_name", "meeting_type", "model", "url", "num_ctx", "chunk_words", "last_folder")
+SAVED_FIELDS = ("org_name", "meeting_type", "model", "url", "num_ctx", "chunk_words", "last_folder",
+                "show_activity")
 
 
 class App:
@@ -53,6 +54,7 @@ class App:
             "num_ctx": tk.StringVar(value="16384"),
             "chunk_words": tk.StringVar(value="1800"),
             "last_folder": tk.StringVar(value=str(Path.home())),
+            "show_activity": tk.BooleanVar(value=False),
         }
         self._load_settings()
         self.messages: queue.Queue = queue.Queue()
@@ -118,6 +120,8 @@ class App:
         self.generate_btn.pack(side="left")
         self.cancel_btn = ttk.Button(buttons, text="Cancel", command=self._cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=8)
+        ttk.Checkbutton(buttons, text="Show model activity", variable=self.vars["show_activity"],
+                        command=lambda: self._tick(reschedule=False)).pack(side="right")
 
         self.progress = ttk.Progressbar(main, mode="determinate", maximum=100)
         self.progress.grid(row=4, column=0, columnspan=3, sticky="ew", pady=4)
@@ -128,9 +132,12 @@ class App:
         self.status = tk.Label(status_frame, text="Ready.", anchor="w", justify="left",
                                font=("TkDefaultFont", 10, "bold"))
         self.status.grid(row=0, column=0, sticky="ew")
+        # Details of what the model is doing: shown only when "Show model activity" is ticked,
+        # or when there is a warning (Ollama may be stuck).
         self.detail = tk.Label(status_frame, text="", anchor="nw", justify="left", fg="#555555",
                                height=2)  # fixed height so the log box below does not jump
         self.detail.grid(row=1, column=0, sticky="ew")
+        self.detail.grid_remove()
         status_frame.bind("<Configure>", lambda e: (self.status.configure(wraplength=e.width),
                                                      self.detail.configure(wraplength=e.width)))
 
@@ -294,6 +301,7 @@ class App:
         self.run_started = None
         self.status.configure(text=status, fg=color)
         self.detail.configure(text="", fg="#555555")
+        self.detail.grid_remove()
 
     def _tick(self, reschedule: bool = True):
         """Every half second, show that the program is alive and what the model is doing."""
@@ -337,6 +345,11 @@ class App:
                           "You can click Cancel and try again.")
                 color = "#b35900"
         self.detail.configure(text=detail, fg=color)
+        warning = color != "#555555"
+        if self.vars["show_activity"].get() or warning:
+            self.detail.grid()
+        else:
+            self.detail.grid_remove()
 
     def _cancel(self):
         self.cancel_event.set()
@@ -361,7 +374,8 @@ class App:
             return
         for key in SAVED_FIELDS:
             if key in data:
-                self.vars[key].set(str(data[key]))
+                value = data[key]
+                self.vars[key].set(value if isinstance(value, bool) else str(value))
 
     def _save_settings(self):
         try:

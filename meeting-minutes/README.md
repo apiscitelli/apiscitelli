@@ -37,12 +37,12 @@ A one-hour meeting usually takes a few minutes, depending on your computer.
 
 ### Is it still working?
 
-While it runs, the line under the progress bar shows the time elapsed and what the model is doing:
+While it runs, the line under the progress bar shows the time elapsed and the current step. To also see what the model is doing, tick **Show model activity** (next to Cancel):
 
 - **"Waiting for the model to start answering"**: the model is reading the text. The first step also loads the model into memory, which can take a minute or two.
 - **"The model is writing its answer: 350 pieces of text so far (12.4 per second)"**: it is working. The number keeps going up.
 - If the speed is below about 2 per second, the model is probably running on your processor rather than your graphics card. Lowering **Context size** to 8192 often helps. To check, run `ollama ps` in a terminal while it is working: the PROCESSOR column shows how much is on the GPU.
-- An **orange message** means Ollama has gone quiet for several minutes and may be stuck. Click **Cancel** and try again.
+- An **orange message** always appears, even with the box unticked, if Ollama has gone quiet for several minutes and may be stuck. Click **Cancel** and try again.
 
 **Cancel** stops the model straight away, and you can start again immediately.
 
