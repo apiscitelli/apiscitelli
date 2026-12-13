@@ -212,3 +212,47 @@ def test_abort_stops_a_slow_request():
             client.chat("system", "user")
     finally:
         server.shutdown()
+
+
+def test_streaming_reply_and_activity():
+    """Replies arrive in pieces; the client joins them and counts them for the status line."""
+    import json
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from minutes.ollama_client import OllamaClient
+
+    seen = {}
+
+    class StreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen["stream"] = request["stream"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            for piece in ['{"para', 'graphs": ', '["Done."]}']:
+                line = {"message": {"role": "assistant", "content": piece}, "done": False}
+                self.wfile.write((json.dumps(line) + "\n").encode())
+                self.wfile.flush()
+                time.sleep(0.2)
+            self.wfile.write(b'{"message": {"role": "assistant", "content": ""}, "done": true}\n')
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    client = OllamaClient(f"http://127.0.0.1:{server.server_address[1]}")
+    snapshots = []
+    poller = threading.Timer(0.3, lambda: snapshots.append(client.activity()))
+    poller.start()
+    try:
+        assert client.chat_json("system", "user", {"type": "object"}) == {"paragraphs": ["Done."]}
+        assert seen["stream"] is True
+        assert snapshots and snapshots[0].request_started is not None and snapshots[0].tokens >= 1
+        assert client.activity().request_started is None  # nothing in progress afterwards
+    finally:
+        server.shutdown()

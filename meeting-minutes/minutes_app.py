@@ -12,6 +12,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -26,6 +27,10 @@ FILE_TYPES = [("Documents", "*.txt *.docx *.pdf *.md"), ("Word", "*.docx"), ("PD
               ("Text", "*.txt"), ("All files", "*.*")]
 MEETING_TYPES = ["Board of Directors", "Annual General Meeting", "Special General Meeting",
                  "Executive Committee", "Finance Committee", "Governance Committee", "Committee"]
+# How long Ollama may stay silent before we warn that it might be stuck.
+STALL_BEFORE_FIRST_WORD = 300  # seconds (loading a model on a slow computer takes a while)
+STALL_WHILE_WRITING = 120  # seconds
+SLOW_SPEED = 2.0  # tokens per second
 SAVED_FIELDS = ("org_name", "meeting_type", "model", "url", "num_ctx", "chunk_words", "last_folder")
 
 
@@ -55,9 +60,13 @@ class App:
         self.worker: threading.Thread | None = None
         self.active_client: OllamaClient | None = None
         self.run_id = 0  # messages from a cancelled run are ignored
+        self.run_started: float | None = None
+        self.current_step = ""
+        self.ticks = 0
         self._build()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(100, self._poll)
+        root.after(500, self._tick)
 
     # ------------------------------------------------------------------ layout
     def _build(self):
@@ -113,9 +122,21 @@ class App:
         self.progress = ttk.Progressbar(main, mode="determinate", maximum=100)
         self.progress.grid(row=4, column=0, columnspan=3, sticky="ew", pady=4)
 
+        status_frame = ttk.Frame(main)
+        status_frame.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        status_frame.columnconfigure(0, weight=1)
+        self.status = tk.Label(status_frame, text="Ready.", anchor="w", justify="left",
+                               font=("TkDefaultFont", 10, "bold"))
+        self.status.grid(row=0, column=0, sticky="ew")
+        self.detail = tk.Label(status_frame, text="", anchor="nw", justify="left", fg="#555555",
+                               height=2)  # fixed height so the log box below does not jump
+        self.detail.grid(row=1, column=0, sticky="ew")
+        status_frame.bind("<Configure>", lambda e: (self.status.configure(wraplength=e.width),
+                                                     self.detail.configure(wraplength=e.width)))
+
         log_frame = ttk.Frame(main)
-        log_frame.grid(row=5, column=0, columnspan=3, sticky="nsew")
-        main.rowconfigure(5, weight=1)
+        log_frame.grid(row=6, column=0, columnspan=3, sticky="nsew")
+        main.rowconfigure(6, weight=1)
         self.log = tk.Text(log_frame, height=9, wrap="word", state="disabled")
         scroll = ttk.Scrollbar(log_frame, command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
@@ -193,6 +214,9 @@ class App:
         self.generate_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.progress["value"] = 0
+        self.run_started = time.monotonic()
+        self.current_step = "Starting..."
+        self._tick(reschedule=False)
         self.worker = threading.Thread(
             target=self._run, daemon=True,
             args=(self.run_id, self.cancel_event, transcript_path, self.vars["agenda"].get().strip(),
@@ -242,15 +266,18 @@ class App:
                 elif kind == "progress":
                     self.progress["value"] = message[1] * 100
                     self._log(message[2])
+                    if not message[2].lstrip().startswith("Warning"):
+                        self.current_step = message[2].strip()
                 elif kind == "done":
-                    self._finish()
+                    self._finish(f"Finished in {_clock(time.monotonic() - self.run_started)}.", "#1a7f37")
                     self.active_client = None
                     self._log(f"Saved: {message[1]}")
                     if messagebox.askyesno("Minutes ready",
                                            f"The draft minutes were saved to:\n{message[1]}\n\nOpen them now?"):
                         _open_file(message[1])
                 elif kind == "error":
-                    self._finish()
+                    self._finish("Cancelled." if message[1] is None else "Stopped because of an error.",
+                                 "#555555" if message[1] is None else "#c00000")
                     self.active_client = None
                     if message[1] is None:
                         self._log("Cancelled.")
@@ -261,16 +288,62 @@ class App:
             pass
         self.root.after(100, self._poll)
 
-    def _finish(self):
+    def _finish(self, status: str = "Ready.", color: str = "#000000"):
         self.generate_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
+        self.run_started = None
+        self.status.configure(text=status, fg=color)
+        self.detail.configure(text="", fg="#555555")
+
+    def _tick(self, reschedule: bool = True):
+        """Every half second, show that the program is alive and what the model is doing."""
+        if reschedule:
+            self.root.after(500, self._tick)
+        if self.run_started is None:
+            return
+        self.ticks += 1
+        now = time.monotonic()
+        dots = "." * (self.ticks % 4)
+        self.status.configure(
+            text=f"Working{dots:<3}   {_clock(now - self.run_started)} elapsed   |   {self.current_step}",
+            fg="#1f3a5f")
+
+        client = self.active_client
+        activity = client.activity() if client is not None else None
+        detail, color = "", "#555555"
+        if activity is None or activity.request_started is None:
+            detail = "Preparing the next step..."
+        elif activity.first_token_at is None:
+            waited = now - activity.request_started
+            detail = (f"Waiting for the model to start answering ({_clock(waited)}). "
+                      "It is reading the text; the first step also loads the model into memory, "
+                      "which can take a minute or two.")
+            if waited > STALL_BEFORE_FIRST_WORD:
+                detail = (f"No answer from Ollama for {_clock(waited)}. It may be stuck, or your computer may "
+                          "be very slow with this model. You can click Cancel and try a smaller "
+                          "'Context size' (e.g. 8192) and 'Words per part' (e.g. 1000).")
+                color = "#b35900"
+        else:
+            writing_for = max(activity.last_token_at - activity.first_token_at, 0.001)
+            speed = activity.tokens / writing_for if activity.tokens > 5 else 0
+            silent = now - activity.last_token_at
+            detail = f"The model is writing its answer: {activity.tokens:,} pieces of text so far"
+            detail += f" ({speed:.1f} per second)." if speed else "."
+            if speed and speed < SLOW_SPEED:
+                detail += (" That is slow: the model may be running on your processor instead of your "
+                           "graphics card. A smaller 'Context size' can help.")
+            if silent > STALL_WHILE_WRITING:
+                detail = (f"Ollama has not written anything for {_clock(silent)}. It may be stuck. "
+                          "You can click Cancel and try again.")
+                color = "#b35900"
+        self.detail.configure(text=detail, fg=color)
 
     def _cancel(self):
         self.cancel_event.set()
         if self.active_client is not None:
             self.active_client.abort()  # stops the request Ollama is working on
         self.active_client = None
-        self._finish()
+        self._finish("Cancelled.", "#555555")
         self.progress["value"] = 0
         self._log("Cancelled. You can start again.")
 
@@ -303,6 +376,12 @@ class App:
         if self.active_client is not None:
             self.active_client.abort()
         self.root.destroy()
+
+
+def _clock(seconds: float) -> str:
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
 
 
 def _int(value: str, default: int) -> int:

@@ -7,6 +7,8 @@ import json
 import re
 import socket
 import threading
+import time
+from dataclasses import dataclass
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,6 +20,14 @@ class OllamaError(Exception):
 
 class RequestAborted(OllamaError):
     """Raised when abort() stops a request (the user pressed Cancel)."""
+
+
+@dataclass
+class Activity:
+    request_started: float | None  # time.monotonic() when the current request began
+    first_token_at: float | None   # when the model started writing its answer
+    last_token_at: float | None    # when the model last wrote something
+    tokens: int                    # pieces of text written so far in this request
 
 
 class OllamaClient:
@@ -38,6 +48,10 @@ class OllamaClient:
         self._lock = threading.Lock()
         self._connection: http.client.HTTPConnection | None = None
         self._aborted = False
+        self._request_started: float | None = None
+        self._first_token_at: float | None = None
+        self._last_token_at: float | None = None
+        self._tokens = 0
 
     # ------------------------------------------------------------------ helpers
     def abort(self) -> None:
@@ -53,8 +67,18 @@ class OllamaClient:
             except OSError:
                 pass
 
-    def _post(self, path: str, payload: dict) -> dict:
-        url = urllib.parse.urlsplit(self.base_url + path)
+    def activity(self) -> "Activity":
+        """A snapshot of the request in progress, for showing that work is happening."""
+        with self._lock:
+            return Activity(self._request_started, self._first_token_at,
+                            self._last_token_at, self._tokens)
+
+    def _stream_chat(self, payload: dict) -> str:
+        """POST to /api/chat with streaming on, and return the full reply text.
+
+        Streaming lets us count the pieces (tokens) as the model writes them,
+        so the window can show the model is working, and Cancel can stop it at once."""
+        url = urllib.parse.urlsplit(self.base_url + "/api/chat")
         connection_class = (http.client.HTTPSConnection if url.scheme == "https"
                             else http.client.HTTPConnection)
         connection = connection_class(url.hostname, url.port, timeout=self.timeout)
@@ -62,31 +86,57 @@ class OllamaClient:
             if self._aborted:
                 raise RequestAborted("Cancelled")
             self._connection = connection
+            self._request_started = time.monotonic()
+            self._first_token_at = self._last_token_at = None
+            self._tokens = 0
+        parts: list[str] = []
         try:
             connection.request("POST", url.path, body=json.dumps(payload).encode("utf-8"),
                                headers={"Content-Type": "application/json"})
             response = connection.getresponse()
-            body = response.read().decode("utf-8", errors="replace")
+            if response.status != 200:
+                body = response.read().decode("utf-8", errors="replace")
+                raise OllamaError(f"Ollama returned HTTP {response.status}: {body}")
+            while True:
+                line = response.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if data.get("error"):
+                    raise OllamaError(f"Ollama reported an error: {data['error']}")
+                piece = (data.get("message") or {}).get("content", "")
+                if piece:
+                    parts.append(piece)
+                    now = time.monotonic()
+                    with self._lock:
+                        self._tokens += 1
+                        self._last_token_at = now
+                        if self._first_token_at is None:
+                            self._first_token_at = now
+                if data.get("done"):
+                    break
         except (OSError, http.client.HTTPException) as exc:
             if self._aborted:
                 raise RequestAborted("Cancelled") from exc
             if isinstance(exc, TimeoutError):
-                raise OllamaError("Ollama took too long to respond (timed out).") from exc
+                raise OllamaError("Ollama stopped responding (timed out).") from exc
             raise OllamaError(
                 f"Could not reach Ollama at {self.base_url}. Is Ollama running? ({exc})"
             ) from exc
         finally:
             with self._lock:
                 self._connection = None
+                self._request_started = None
             connection.close()
         if self._aborted:
             raise RequestAborted("Cancelled")
-        if response.status != 200:
-            raise OllamaError(f"Ollama returned HTTP {response.status}: {body}")
-        try:
-            return json.loads(body)
-        except json.JSONDecodeError as exc:
-            raise OllamaError(f"Unexpected reply from Ollama: {body[:200]}") from exc
+        return "".join(parts)
 
     def check(self) -> str:
         """Confirm Ollama is running and the model is installed. Returns a status message."""
@@ -115,7 +165,7 @@ class OllamaClient:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            "stream": False,
+            "stream": True,
             "options": {"num_ctx": self.num_ctx, "temperature": self.temperature},
         }
         if schema is not None:
@@ -124,7 +174,7 @@ class OllamaClient:
             # qwen3 "thinking" is slow and not needed for this task.
             payload["think"] = False
         try:
-            result = self._post("/api/chat", payload)
+            content = self._stream_chat(payload)
         except RequestAborted:
             raise
         except OllamaError as exc:
@@ -132,10 +182,9 @@ class OllamaClient:
             if self._send_think_flag and "think" in str(exc).lower():
                 self._send_think_flag = False
                 payload.pop("think", None)
-                result = self._post("/api/chat", payload)
+                content = self._stream_chat(payload)
             else:
                 raise
-        content = result.get("message", {}).get("content", "")
         return strip_thinking(content)
 
     def chat_json(self, system: str, user: str, schema: dict) -> dict:
